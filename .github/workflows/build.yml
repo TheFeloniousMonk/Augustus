@@ -261,9 +261,45 @@ jobs:
           path: staging/
           retention-days: 1
 
+  # Checks the files exactly as publish will see them. Runs on manual
+  # builds too, so a test run proves the release would be complete.
+  release-files:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/
+          merge-multiple: true
+
+      - name: List collected artifacts
+        run: ls -lh dist/
+
+      # Every file an update manifest points to must be in the release under
+      # exactly that name, or electron-updater gets a 404 (v0.9.70 and v0.9.72
+      # shipped latest.yml naming Augustus-Setup-<v>.exe while the asset was
+      # Augustus.Setup.<v>.exe). The two macOS .mcpb files must also both be
+      # here, since they come from different jobs.
+      - name: Verify release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=0
+          for yml in dist/latest*.yml; do
+            for url in $(grep -E '^\s*-?\s*(url|path):' "$yml" | sed -E 's/.*(url|path):\s*//'); do
+              if [ ! -f "dist/$url" ]; then echo "::error::$yml names $url, which is not in the release"; missing=1; fi
+            done
+          done
+          for want in darwin-arm64 darwin-x64 win32 linux; do
+            if ! ls dist/augustus-mcp-*-"$want".mcpb >/dev/null 2>&1; then echo "::error::no $want .mcpb"; missing=1; fi
+          done
+          for f in dist/*; do case "$f" in *" "*) echo "::error::space in $f"; missing=1;; esac; done
+          exit $missing
+
   # Publish release after ALL platform builds complete — no race condition
   publish:
-    needs: build
+    needs: [build, release-files]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
