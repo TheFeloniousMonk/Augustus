@@ -1,6 +1,6 @@
 {
     "name": "augustus-electron",
-    "version": "0.9.71",
+    "version": "0.9.72",
     "description": "Augustus - Electron Shell",
     "main": "main.js",
     "scripts": {
