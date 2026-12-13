@@ -154,7 +154,14 @@ jobs:
                       if fh.read(4) not in magics:
                           continue
                   out = subprocess.run(["otool", "-l", p], capture_output=True, text=True).stdout
-                  vers = re.findall(r"^\s*(?:minos|version) (\d+(?:\.\d+)*)", out, re.M)
+                  # Only LC_BUILD_VERSION's minos and LC_VERSION_MIN_MACOSX's
+                  # version; LC_BUILD_VERSION also lists linker tool versions.
+                  vers = []
+                  for block in out.split("Load command")[1:]:
+                      if "cmd LC_BUILD_VERSION" in block:
+                          vers += re.findall(r"^\s*minos (\d+(?:\.\d+)*)", block, re.M)
+                      elif "cmd LC_VERSION_MIN_MACOSX" in block:
+                          vers += re.findall(r"^\s*version (\d+(?:\.\d+)*)", block, re.M)
                   if not vers:
                       continue
                   v = max(tuple(int(x) for x in s.split(".")) for s in vers)
