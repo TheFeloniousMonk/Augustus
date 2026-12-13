@@ -70,5 +70,8 @@
                 "to": "frontend/dist"
             }
         ]
+    },
+    "overrides": {
+        "tar": "8.1.8"
     }
 }
