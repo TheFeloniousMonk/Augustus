@@ -30,7 +30,11 @@ def get_platform_tag() -> str:
     if system == "windows":
         return "win32"
     elif system == "darwin":
-        return "darwin"
+        # The bundled server is a native PyInstaller binary, so each macOS
+        # architecture gets its own file (the two release jobs used to emit
+        # the same name and one overwrote the other).
+        machine = platform.machine().lower()
+        return "darwin-arm64" if machine in ("arm64", "aarch64") else "darwin-x64"
     else:
         return "linux"
 
