@@ -26,10 +26,12 @@ jobs:
             platform: mac-x64
             mac_arch: x64
             lipo_arch: x86_64
+            mac_min: '14.0'
           - os: macos-15
             platform: mac-arm64
             mac_arch: arm64
             lipo_arch: arm64
+            mac_min: '15.0'
           - os: ubuntu-latest
             platform: linux
 
@@ -53,7 +55,7 @@ jobs:
 
       # cryptography 49+ ships no Intel macOS wheel, so pip builds it from
       # source on the x64 job. Give it a static OpenSSL built for the app's
-      # minimum macOS (electron mac.minimumSystemVersion 12.0), the way
+      # minimum macOS (matrix.mac_min, passed to electron-builder), the way
       # cryptography's own wheels are made, instead of Homebrew's dynamic
       # OpenSSL built for the runner's macOS 15.
       - name: Build static OpenSSL (macOS x64)
@@ -62,7 +64,7 @@ jobs:
         env:
           OPENSSL_VERSION: 3.5.10
           OPENSSL_SHA256: 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
-          MACOSX_DEPLOYMENT_TARGET: '12.0'
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.mac_min }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
@@ -75,7 +77,7 @@ jobs:
           make install_sw >/dev/null
           echo "OPENSSL_DIR=$RUNNER_TEMP/openssl" >> "$GITHUB_ENV"
           echo "OPENSSL_STATIC=1" >> "$GITHUB_ENV"
-          echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=${{ matrix.mac_min }}" >> "$GITHUB_ENV"
 
       # Install Python dependencies + PyInstaller
       - name: Install Python dependencies
@@ -127,6 +129,45 @@ jobs:
             exit 1
           fi
 
+      # Every Mach-O file in the bundled backend must run on the macOS the
+      # DMG declares (matrix.mac_min). pip installs wheels tagged for the
+      # runner's macOS, so a dependency update can raise the real minimum
+      # without anyone noticing; this makes that a build failure instead.
+      - name: Verify backend minimum macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MAC_MIN: ${{ matrix.mac_min }}
+        run: |
+          python - <<'PY'
+          import os, re, subprocess, sys
+          root = "backend/dist/augustus"
+          want = tuple(int(x) for x in os.environ["MAC_MIN"].split("."))
+          magics = {b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
+          checked, worst, bad = 0, (0,), []
+          for d, _, files in os.walk(root):
+              for f in files:
+                  p = os.path.join(d, f)
+                  if os.path.islink(p):
+                      continue
+                  with open(p, "rb") as fh:
+                      if fh.read(4) not in magics:
+                          continue
+                  out = subprocess.run(["otool", "-l", p], capture_output=True, text=True).stdout
+                  vers = re.findall(r"^\s*(?:minos|version) (\d+(?:\.\d+)*)", out, re.M)
+                  if not vers:
+                      continue
+                  v = max(tuple(int(x) for x in s.split(".")) for s in vers)
+                  checked += 1
+                  worst = max(worst, v)
+                  if v > want:
+                      bad.append((".".join(map(str, v)), os.path.relpath(p, root)))
+          print(f"Mach-O files checked: {checked}; highest minimum: {'.'.join(map(str, worst))}; declared: {os.environ['MAC_MIN']}")
+          for v, p in sorted(bad):
+              print(f"::error::{p} needs macOS {v}, above the declared {os.environ['MAC_MIN']}")
+          sys.exit(1 if bad or not checked else 0)
+          PY
+
       # Build frontend (Vite)
       - name: Install frontend dependencies
         run: npm ci
@@ -153,7 +194,7 @@ jobs:
             # flag, so every mac job built both DMGs and merge-multiple picked
             # whichever landed last. -c.mac.target=dmg drops that arch list so
             # the flag decides.
-            npx electron-builder --mac --${{ matrix.mac_arch }} -c.mac.target=dmg --publish never
+            npx electron-builder --mac --${{ matrix.mac_arch }} -c.mac.target=dmg -c.mac.minimumSystemVersion=${{ matrix.mac_min }} --publish never
           else
             npx electron-builder --publish never
           fi
