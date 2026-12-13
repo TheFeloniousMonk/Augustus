@@ -3,6 +3,9 @@ name: Build & Release
 on:
   push:
     tags: ['v*']
+  # Manual runs build every platform and upload the artifacts, but never
+  # publish: the publish job runs only for a v* tag.
+  workflow_dispatch:
 
 jobs:
   build:
@@ -14,11 +17,12 @@ jobs:
         include:
           - os: windows-latest
             platform: win
-          # macOS x86_64 — cross-compiled on Apple Silicon via Rosetta 2 and
-          # the python.org universal2 Python, since GitHub-hosted Intel macOS
-          # runners (macos-13) have become unreliable / queue indefinitely.
+          # macOS x86_64 — built natively on GitHub's Intel macOS 15 runner.
+          # The earlier Rosetta cross-compile on Apple Silicon broke once
+          # cryptography (49+) stopped publishing Intel macOS wheels: pip
+          # built it from source with the arm64 toolchain (v0.9.71 failure).
           # The lipo verify step downstream guarantees we actually shipped x86_64.
-          - os: macos-15
+          - os: macos-15-intel
             platform: mac-x64
             mac_arch: x64
             lipo_arch: x86_64
@@ -41,53 +45,63 @@ jobs:
           node-version: 24.24.0
 
       - name: Setup Python
-        if: matrix.mac_arch != 'x64'
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: 'pip'
           cache-dependency-path: backend/requirements.txt
 
-      # Cross-compile path for the macOS x64 job — runs on macos-15 (arm64)
-      # but installs the python.org universal2 Python and drives it through
-      # `arch -x86_64` so PyInstaller emits an x86_64 backend. The lipo step
-      # below verifies the output before we proceed.
-      - name: Setup Python (macOS x86_64 cross-compile)
+      # cryptography 49+ ships no Intel macOS wheel, so pip builds it from
+      # source on the x64 job. Give it a static OpenSSL built for the app's
+      # minimum macOS (electron mac.minimumSystemVersion 12.0), the way
+      # cryptography's own wheels are made, instead of Homebrew's dynamic
+      # OpenSSL built for the runner's macOS 15.
+      - name: Build static OpenSSL (macOS x64)
         if: matrix.mac_arch == 'x64'
         shell: bash
+        env:
+          OPENSSL_VERSION: 3.5.10
+          OPENSSL_SHA256: 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+          MACOSX_DEPLOYMENT_TARGET: '12.0'
         run: |
-          set -e
-          sudo softwareupdate --install-rosetta --agree-to-license || true
-          PY_VERSION="3.11.9"
-          PKG="python-${PY_VERSION}-macos11.pkg"
-          curl -fsSL "https://www.python.org/ftp/python/${PY_VERSION}/${PKG}" -o "/tmp/${PKG}"
-          sudo installer -pkg "/tmp/${PKG}" -target /
-          PY_DIR="/Library/Frameworks/Python.framework/Versions/3.11/bin"
-          echo "${PY_DIR}" >> "$GITHUB_PATH"
-          echo "PY_CMD=arch -x86_64 ${PY_DIR}/python3" >> "$GITHUB_ENV"
-          arch -x86_64 "${PY_DIR}/python3" --version
-          arch -x86_64 "${PY_DIR}/python3" -c "import platform; print('reports machine:', platform.machine())"
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" -o openssl.tar.gz
+          echo "${OPENSSL_SHA256}  openssl.tar.gz" | shasum -a 256 -c -
+          tar xzf openssl.tar.gz
+          cd "openssl-${OPENSSL_VERSION}"
+          ./Configure darwin64-x86_64-cc no-shared no-tests no-docs --prefix="$RUNNER_TEMP/openssl" --libdir=lib
+          make -j"$(sysctl -n hw.ncpu)" >/dev/null
+          make install_sw >/dev/null
+          echo "OPENSSL_DIR=$RUNNER_TEMP/openssl" >> "$GITHUB_ENV"
+          echo "OPENSSL_STATIC=1" >> "$GITHUB_ENV"
+          echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
 
       # Install Python dependencies + PyInstaller
       - name: Install Python dependencies
         shell: bash
         run: |
-          PY="${PY_CMD:-python}"
-          $PY -m pip install -r backend/requirements.txt
-          $PY -m pip install "pyinstaller>=6.0.0"
+          python -m pip install -r backend/requirements.txt
+          python -m pip install "pyinstaller>=6.0.0"
 
-      # Bundle Python backend with PyInstaller. Cross-compile job invokes
-      # PyInstaller directly under `arch -x86_64` rather than going through
-      # build_backend.py, so subprocess spawns inherit x86_64 mode.
+      # Fail early if the x64 job got a cryptography it cannot load, or one
+      # built for a newer macOS than the app supports.
+      - name: Verify cryptography (macOS x64)
+        if: matrix.mac_arch == 'x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -c "import cryptography, platform; from cryptography.hazmat.backends.openssl.backend import backend; print('cryptography', cryptography.__version__, backend.openssl_version_text(), platform.machine())"
+          SO=$(python -c "import cryptography.hazmat.bindings._rust as m; print(m.__file__)")
+          lipo -archs "$SO"
+          otool -l "$SO" | grep -A3 LC_BUILD_VERSION | grep minos
+          if otool -L "$SO" | grep -qi 'libssl\|libcrypto'; then echo "::error::cryptography links OpenSSL dynamically"; exit 1; fi
+
+      # Bundle Python backend with PyInstaller
       - name: Build backend (PyInstaller)
         shell: bash
         working-directory: backend
-        run: |
-          if [ -n "$PY_CMD" ]; then
-            $PY_CMD -m PyInstaller augustus.spec --clean --noconfirm
-          else
-            python build_backend.py
-          fi
+        run: python build_backend.py
 
       # Verify PyInstaller output exists
       - name: Verify backend build
@@ -186,6 +200,7 @@ jobs:
   # Publish release after ALL platform builds complete — no race condition
   publish:
     needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
